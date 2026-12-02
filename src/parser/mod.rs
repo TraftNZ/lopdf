@@ -16,7 +16,7 @@ use nom::combinator::{map, map_opt, map_res, opt, verify};
 use nom::error::{ErrorKind, ParseError};
 use nom::multi::{fold_many0, fold_many1, many0, many0_count};
 use nom::sequence::{delimited, pair, preceded, separated_pair, terminated};
-use nom::{AsBytes, AsChar, Input, IResult, Parser};
+use nom::{AsBytes, AsChar, IResult, Parser};
 use nom_locate::LocatedSpan;
 
 pub(crate) mod cmap_parser;
@@ -378,7 +378,12 @@ pub fn indirect_object(
     input: ParserInput, offset: usize, expected_id: Option<ObjectId>, reader: &Reader,
     already_seen: &mut HashSet<ObjectId>,
 ) -> crate::Result<(ObjectId, Object)> {
-    let (id, mut object) = _indirect_object(input.take_from(offset), offset, expected_id, reader, already_seen)?;
+    // A fresh span over the suffix, not `input.take_from(offset)`: nom_locate
+    // counts every newline before `offset` to keep a line number nothing reads,
+    // which made loading a document quadratic in its size and object count.
+    let suffix = input.fragment().get(offset..).ok_or(Error::IndirectObject { offset })?;
+    let (id, mut object) =
+        _indirect_object(ParserInput::new_extra(suffix, input.extra), offset, expected_id, reader, already_seen)?;
 
     offset_stream(&mut object, offset);
 
@@ -642,6 +647,8 @@ pub fn content(input: ParserInput) -> Option<Content<Vec<Operation>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Document;
+    use std::collections::BTreeMap;
 
     fn test_span(s: &'_ [u8]) -> ParserInput<'_> {
         LocatedSpan::new_extra(s, "test")
@@ -804,6 +811,31 @@ startxref
         assert_eq!(operators, ["BI", "Q"]);
         let image = out.operations[0].operands[0].as_stream().unwrap();
         assert_eq!(image.content, b"\0\x0C");
+    }
+
+    #[test]
+    fn indirect_object_at_offset() {
+        let mut buffer = b"%PDF-1.7\n".to_vec();
+        buffer.extend(std::iter::repeat_n(b"% filler line\n".as_slice(), 64).flatten());
+        let offset = buffer.len();
+        buffer.extend_from_slice(b"7 0 obj\n<< /Type /Pattern >>\nendobj\n");
+        let reader = Reader {
+            buffer: &buffer,
+            document: Document::new(),
+            encryption_state: None,
+            raw_objects: BTreeMap::new(),
+        };
+        let input = LocatedSpan::new_extra(buffer.as_slice(), "indirect object");
+
+        let (id, object) = indirect_object(input, offset, Some((7, 0)), &reader, &mut HashSet::new()).unwrap();
+        assert_eq!(id, (7, 0));
+        assert_eq!(object.as_dict().unwrap().get(b"Type").unwrap().as_name().unwrap(), b"Pattern");
+
+        let past_end = buffer.len() + 1;
+        assert!(matches!(
+            indirect_object(input, past_end, None, &reader, &mut HashSet::new()),
+            Err(Error::IndirectObject { offset }) if offset == past_end
+        ));
     }
 
     #[test]
